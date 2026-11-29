@@ -1,13 +1,17 @@
 package lsmkv.bench;
 
+import lsmkv.EngineStats;
 import lsmkv.LsmEngine;
+import lsmkv.LsmOptions;
 import lsmkv.RangeIterator;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.stream.Stream;
@@ -18,38 +22,44 @@ import java.util.stream.Stream;
  */
 public final class DbBench {
     private static final int VALUE_SIZE = 100;
-    private static final long MEMTABLE_BYTES = 4L * 1024 * 1024;
-    private static final int COMPACTION_TRIGGER = 4;
     private static final int SYNC_WRITES = 2_000;
+    private static final List<String> NOTES = new ArrayList<>();
 
     private DbBench() {}
 
     public static void main(String[] args) throws Exception {
         int n = args.length > 0 ? Integer.parseInt(args[0]) : 300_000;
+        LsmOptions base = LsmOptions.defaults();
         Path root = Files.createTempDirectory("lsm-bench");
         try {
             System.out.println("java " + System.getProperty("java.version") + ", "
                     + System.getProperty("os.name") + ", "
                     + Runtime.getRuntime().availableProcessors() + " cores, keys=" + n
-                    + ", value=" + VALUE_SIZE + " B, memtable=" + (MEMTABLE_BYTES >> 20)
-                    + " MiB, compaction trigger=" + COMPACTION_TRIGGER);
-            warmUp(root.resolve("warmup"));
+                    + ", value=" + VALUE_SIZE + " B");
+            System.out.println("options: " + base);
+            warmUp(root.resolve("warmup"), base);
             System.out.println();
             System.out.println("| workload | ops | ops/s | p50 us | p99 us | p99.9 us | max us |");
             System.out.println("|---|---|---|---|---|---|---|");
-            runMain(root.resolve("main"), n);
-            runSync(root.resolve("sync"));
+            readWriteWorkloads(root.resolve("bloom-on"), base, "bloom=10", n, true);
+            readWriteWorkloads(root.resolve("bloom-off"), base.withBloomBitsPerKey(0), "bloom=off", n, false);
+            overwriteWorkload(root.resolve("overwrite"), base, n);
+            syncWorkload(root.resolve("sync"), base.withSyncOnWrite(true));
+
+            System.out.println();
+            for (String note : NOTES) {
+                System.out.println("- " + note);
+            }
         } finally {
             deleteRecursively(root);
         }
     }
 
-    private static void warmUp(Path dir) throws IOException {
+    private static void warmUp(Path dir, LsmOptions opts) throws IOException {
         Random rnd = new Random(7);
-        byte[] value = new byte[VALUE_SIZE];
-        rnd.nextBytes(value);
+        byte[] value = randomValue(rnd);
         byte[][] keys = shuffledKeys(30_000, "w", rnd);
-        try (LsmEngine db = LsmEngine.open(dir, false, MEMTABLE_BYTES, COMPACTION_TRIGGER)) {
+        try (LsmEngine db = LsmEngine.open(dir, opts)) {
             for (byte[] k : keys) {
                 db.put(k, value);
             }
@@ -59,14 +69,14 @@ public final class DbBench {
         }
     }
 
-    private static void runMain(Path dir, int n) throws IOException {
+    private static void readWriteWorkloads(Path dir, LsmOptions opts, String label, int n, boolean withScan)
+            throws IOException {
         Random rnd = new Random(1);
-        byte[] value = new byte[VALUE_SIZE];
-        rnd.nextBytes(value);
+        byte[] value = randomValue(rnd);
         byte[][] keys = shuffledKeys(n, "k", rnd);
         byte[][] missing = shuffledKeys(n, "x", rnd);
 
-        try (LsmEngine db = LsmEngine.open(dir, false, MEMTABLE_BYTES, COMPACTION_TRIGGER)) {
+        try (LsmEngine db = LsmEngine.open(dir, opts)) {
             long[] lat = new long[n];
             long start = System.nanoTime();
             for (int i = 0; i < n; i++) {
@@ -74,7 +84,9 @@ public final class DbBench {
                 db.put(keys[i], value);
                 lat[i] = System.nanoTime() - t0;
             }
-            report("fillrandom, sync=false", n, System.nanoTime() - start, lat);
+            long fillNanos = System.nanoTime() - start;
+            report("fillrandom (" + label + ")", n, fillNanos, lat);
+            noteStats("fillrandom (" + label + ")", db.stats(), fillNanos);
 
             int reads = Math.min(n, 200_000);
 
@@ -89,7 +101,7 @@ public final class DbBench {
                     throw new IllegalStateException("a key written earlier was not found");
                 }
             }
-            report("readrandom (existing keys)", reads, System.nanoTime() - start, lat);
+            report("readrandom, existing keys (" + label + ")", reads, System.nanoTime() - start, lat);
 
             lat = new long[reads];
             start = System.nanoTime();
@@ -102,39 +114,80 @@ public final class DbBench {
                     throw new IllegalStateException("a key that was never written was found");
                 }
             }
-            report("readmissing (absent keys)", reads, System.nanoTime() - start, lat);
+            report("readmissing, absent keys (" + label + ")", reads, System.nanoTime() - start, lat);
 
-            start = System.nanoTime();
-            long count = 0;
-            try (RangeIterator it = db.scan(null, null)) {
-                while (it.valid()) {
-                    it.key();
-                    it.value();
-                    count++;
-                    it.next();
+            if (withScan) {
+                start = System.nanoTime();
+                long count = 0;
+                try (RangeIterator it = db.scan(null, null)) {
+                    while (it.valid()) {
+                        it.key();
+                        it.value();
+                        count++;
+                        it.next();
+                    }
                 }
+                long elapsed = System.nanoTime() - start;
+                if (count != n) {
+                    throw new IllegalStateException("scan returned " + count + " keys, expected " + n);
+                }
+                System.out.printf(Locale.ROOT, "| scan, all keys (%s) | %d | %,.0f keys/s | - | - | - | - |%n",
+                        label, count, count / (elapsed / 1e9));
             }
-            long elapsed = System.nanoTime() - start;
-            if (count != n) {
-                throw new IllegalStateException("scan returned " + count + " keys, expected " + n);
-            }
-            System.out.printf(Locale.ROOT, "| scan (all keys) | %d | %,.0f keys/s | - | - | - | - |%n",
-                    count, count / (elapsed / 1e9));
 
             long logical = (long) n * (keys[0].length + VALUE_SIZE);
             long onDisk = directoryBytes(dir);
-            System.out.printf(Locale.ROOT,
-                    "%ndisk after the run: %d table files, %.1f MiB on disk for %.1f MiB of keys+values (%.2fx)%n",
-                    countFiles(dir, ".sst"), onDisk / 1048576.0, logical / 1048576.0, (double) onDisk / logical);
+            NOTES.add(String.format(Locale.ROOT,
+                    "disk after the %s run: %d table files, %.1f MiB on disk for %.1f MiB of keys+values (%.2fx)",
+                    label, countFiles(dir, ".sst"), onDisk / 1048576.0, logical / 1048576.0,
+                    (double) onDisk / logical));
         }
     }
 
-    private static void runSync(Path dir) throws IOException {
+    /** Each of n/10 distinct keys is overwritten about 10 times: versions pile up and compaction reclaims them. */
+    private static void overwriteWorkload(Path dir, LsmOptions opts, int n) throws IOException {
+        int distinct = Math.max(1, n / 10);
+        int passes = 10;
+        int total = distinct * passes;
+        Random rnd = new Random(3);
+        byte[] value = randomValue(rnd);
+        byte[][] keys = shuffledKeys(distinct, "o", rnd);
+
+        try (LsmEngine db = LsmEngine.open(dir, opts)) {
+            long[] lat = new long[total];
+            int idx = 0;
+            long start = System.nanoTime();
+            for (int pass = 0; pass < passes; pass++) {
+                shuffle(keys, rnd);
+                for (byte[] k : keys) {
+                    long t0 = System.nanoTime();
+                    db.put(k, value);
+                    lat[idx++] = System.nanoTime() - t0;
+                }
+            }
+            long elapsed = System.nanoTime() - start;
+            String label = "overwrite, " + distinct + " keys x " + passes;
+            report(label, total, elapsed, lat);
+            noteStats(label, db.stats(), elapsed);
+
+            for (byte[] k : keys) {
+                if (db.get(k).isEmpty()) {
+                    throw new IllegalStateException("an overwritten key disappeared");
+                }
+            }
+            long logical = (long) distinct * (keys[0].length + VALUE_SIZE);
+            long onDisk = directoryBytes(dir);
+            NOTES.add(String.format(Locale.ROOT,
+                    "disk after the overwrite run: %d table files, %.1f MiB on disk for %.1f MiB of live keys+values (%.2fx)",
+                    countFiles(dir, ".sst"), onDisk / 1048576.0, logical / 1048576.0, (double) onDisk / logical));
+        }
+    }
+
+    private static void syncWorkload(Path dir, LsmOptions opts) throws IOException {
         Random rnd = new Random(2);
-        byte[] value = new byte[VALUE_SIZE];
-        rnd.nextBytes(value);
+        byte[] value = randomValue(rnd);
         byte[][] keys = shuffledKeys(SYNC_WRITES, "s", rnd);
-        try (LsmEngine db = LsmEngine.open(dir, true, MEMTABLE_BYTES, COMPACTION_TRIGGER)) {
+        try (LsmEngine db = LsmEngine.open(dir, opts)) {
             long[] lat = new long[SYNC_WRITES];
             long start = System.nanoTime();
             for (int i = 0; i < SYNC_WRITES; i++) {
@@ -146,18 +199,37 @@ public final class DbBench {
         }
     }
 
+    private static void noteStats(String workload, EngineStats s, long runNanos) {
+        NOTES.add(String.format(Locale.ROOT,
+                "%s: user data %.1f MiB, wrote %.1f MiB to the log and %.1f MiB to tables, write amplification %.2f, "
+                        + "%d flushes, %d compactions, writers stalled %.0f ms (%.0f%% of the run)",
+                workload, s.userBytes() / 1048576.0, s.walBytes() / 1048576.0, s.tableBytes() / 1048576.0,
+                s.writeAmplification(), s.flushes(), s.compactions(), s.stallNanos() / 1e6,
+                100.0 * s.stallNanos() / runNanos));
+    }
+
+    private static byte[] randomValue(Random rnd) {
+        byte[] value = new byte[VALUE_SIZE];
+        rnd.nextBytes(value);
+        return value;
+    }
+
     private static byte[][] shuffledKeys(int n, String prefix, Random rnd) {
         byte[][] keys = new byte[n][];
         for (int i = 0; i < n; i++) {
             keys[i] = (prefix + String.format("%015d", i)).getBytes(StandardCharsets.UTF_8);
         }
-        for (int i = n - 1; i > 0; i--) {
+        shuffle(keys, rnd);
+        return keys;
+    }
+
+    private static void shuffle(byte[][] keys, Random rnd) {
+        for (int i = keys.length - 1; i > 0; i--) {
             int j = rnd.nextInt(i + 1);
             byte[] tmp = keys[i];
             keys[i] = keys[j];
             keys[j] = tmp;
         }
-        return keys;
     }
 
     private static void report(String name, int ops, long elapsedNanos, long[] latencies) {

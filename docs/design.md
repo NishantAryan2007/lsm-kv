@@ -58,3 +58,9 @@ Write amplification needs engine counters: next step.
 ## Decision 17: Options and stats
 LsmOptions (sync, memtable bytes, compaction trigger, Bloom bits per key; 0 = no filter) replaces the open() overload pile; old overloads delegate to it.EngineStats counts user bytes, WAL bytes, table bytes (flush + compaction outputs), and flush/compaction counts and time, read under the write lock.
 Write amplification = (WAL bytes + table bytes) / user bytes. Stall time = flush + compaction time, because both run inside the write lock; it is the direct measure of what background compaction would remove.
+
+## Decision 18: Benchmark v2
+DbBench now runs the read/write workloads on two engines that differ only in Bloom bits per key (10 vs 0), plus an overwrite workload (n/10 keys written 10 times each) and an fsync-per-write workload. Stats lines report write amplification ((WAL + table bytes) / user bytes), flush and compaction counts, and writer stall time. Every workload verifies its own results, so a wrong answer
+fails the run instead of producing a fast number.
+
+Correction: the first v2 run drew absent keys from outside the key range, so the index rejected them without a filter and the Bloom on/off miss comparison measured nothing. Absent keys are now generated inside the range (a present key plus one appended byte).
