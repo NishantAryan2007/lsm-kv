@@ -1,0 +1,21 @@
+java 25.0.2, Windows 11, 12 cores, keys=300000, value=100 B
+options: LsmOptions[syncOnWrite=false, memtableBytes=4194304, compactionTrigger=4, bloomBitsPerKey=10]
+
+| workload | ops | ops/s | p50 us | p99 us | p99.9 us | max us |
+|---|---|---|---|---|---|---|
+| fillrandom (bloom=10) | 300000 | 209,647 | 2 | 8 | 36 | 189531 |
+| readrandom, existing keys (bloom=10) | 200000 | 149,521 | 6 | 15 | 47 | 1428 |
+| readmissing, absent keys (bloom=10) | 200000 | 1,193,073 | 0 | 6 | 12 | 939 |
+| scan, all keys (bloom=10) | 300000 | 2,692,539 keys/s | - | - | - | - |
+| fillrandom (bloom=off) | 300000 | 252,252 | 2 | 4 | 24 | 153986 |
+| readrandom, existing keys (bloom=off) | 200000 | 70,940 | 14 | 32 | 119 | 1422 |
+| readmissing, absent keys (bloom=off) | 200000 | 60,864 | 14 | 34 | 119 | 1509 |
+| overwrite, 30000 keys x 10 | 300000 | 272,264 | 2 | 5 | 26 | 69252 |
+| fillrandom, sync=true (fsync per write) | 2000 | 4,468 | 210 | 307 | 502 | 8932 |
+
+- fillrandom (bloom=10): user data 33.2 MiB, wrote 40.3 MiB to the log and 84.3 MiB to tables, write amplification 3.76, 9 flushes, 2 compactions, writers stalled 507 ms (35% of the run)
+- disk after the bloom=10 run: 3 table files, 39.8 MiB on disk for 33.2 MiB of keys+values (1.20x)
+- fillrandom (bloom=off): user data 33.2 MiB, wrote 40.3 MiB to the log and 83.5 MiB to tables, write amplification 3.73, 9 flushes, 2 compactions, writers stalled 384 ms (32% of the run)
+- disk after the bloom=off run: 3 table files, 39.5 MiB on disk for 33.2 MiB of keys+values (1.19x)
+- overwrite, 30000 keys x 10: user data 33.2 MiB, wrote 40.3 MiB to the log and 45.8 MiB to tables, write amplification 2.60, 9 flushes, 2 compactions, writers stalled 264 ms (24% of the run)
+- disk after the overwrite run: 3 table files, 14.3 MiB on disk for 3.3 MiB of live keys+values (4.30x)

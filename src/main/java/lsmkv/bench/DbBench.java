@@ -17,8 +17,8 @@ import java.util.Random;
 import java.util.stream.Stream;
 
 /**
- * db_bench-style load generator for the engine.
- * Run: mvn -q -DskipTests package, then: java -cp target/classes lsmkv.bench.DbBench [numKeys]
+- db_bench-style load generator for the engine.
+- Run: mvn -q -DskipTests package, then: java -cp target/classes lsmkv.bench.DbBench [numKeys]
  */
 public final class DbBench {
     private static final int VALUE_SIZE = 100;
@@ -74,7 +74,7 @@ public final class DbBench {
         Random rnd = new Random(1);
         byte[] value = randomValue(rnd);
         byte[][] keys = shuffledKeys(n, "k", rnd);
-        byte[][] missing = shuffledKeys(n, "x", rnd);
+        byte[][] missing = absentKeysInsideRange(keys);
 
         try (LsmEngine db = LsmEngine.open(dir, opts)) {
             long[] lat = new long[n];
@@ -230,6 +230,16 @@ public final class DbBench {
             keys[i] = keys[j];
             keys[j] = tmp;
         }
+    }
+
+    /** For each present key, a key that was never written but sorts right after it, inside the key range. */
+    private static byte[][] absentKeysInsideRange(byte[][] present) {
+        byte[][] absent = new byte[present.length][];
+        for (int i = 0; i < present.length; i++) {
+            absent[i] = Arrays.copyOf(present[i], present[i].length + 1);
+            absent[i][present[i].length] = 'x';
+        }
+        return absent;
     }
 
     private static void report(String name, int ops, long elapsedNanos, long[] latencies) {

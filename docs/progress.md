@@ -17,3 +17,4 @@ Step 14: CI (Linux + Windows) and crash fault injection, ~114 tests passing.
 Step 15a: DbBench load generator, baseline recorded in docs/benchmarks.md
 Step 15b-1: LsmOptions, EngineStats, Bloom on/off switch, 118 tests passing.
 Step 15b-2: DbBench v2. to progress.md
+Step 15 done: benchmarks, write amplification, Bloom comparison, 3x300k + 1M runs recorded in docs/benchmarks.md.
