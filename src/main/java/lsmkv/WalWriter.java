@@ -11,13 +11,14 @@ import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.WRITE;
 
 /**
- * Appends records to the log. Not thread-safe: the engine's single writer owns it.
- * Record layout: [crc32c:4][len:4][type:1][seq:8][keyLen:4][key][valLen:4][value], big-endian.
- * The crc covers everything after the first 8 bytes.
+- Appends records to the log. Not thread-safe: the engine's single writer owns it.
+- Record layout: [crc32c:4][len:4][type:1][seq:8][keyLen:4][key][valLen:4][value], big-endian.
+- The crc covers everything after the first 8 bytes.
  */
 public final class WalWriter implements AutoCloseable {
     private final FileChannel channel;
     private final boolean syncOnWrite;
+    private long bytesWritten;
 
     public WalWriter(Path path, boolean syncOnWrite) throws IOException {
         this.channel = FileChannel.open(path, CREATE, WRITE, APPEND);
@@ -48,9 +49,15 @@ public final class WalWriter implements AutoCloseable {
         while (buf.hasRemaining()) {   // a single write() may be partial
             channel.write(buf);
         }
+        bytesWritten += 8 + payloadLen;
         if (syncOnWrite) {
             channel.force(false);
         }
+    }
+
+    /** Total bytes appended through this writer. */
+    public long bytesWritten() {
+        return bytesWritten;
     }
 
     /** Flushes appended data to disk (use when syncOnWrite is false). */

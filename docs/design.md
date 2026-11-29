@@ -54,3 +54,7 @@ CrashPoints.at("...") calls at every step of flush, compaction and the MANIFEST 
 A db_bench-style load generator (lsmkv.bench.DbBench), not JMH: the questions are end-to-end (throughput, latency percentiles, space use) with real disk I/O, which JMH's micro-benchmark model fits poorly. Reports ops/s and p50/p99/p99.9/max for random writes (sync off and on), random reads of present and absent keys, a full scan, and on-disk size. JIT warm-up on a separate engine; keys pre-generated outside the timed region; three runs, median reported. JMH remains an option for
 micro-benchmarks (hashing, block seek). 
 Write amplification needs engine counters: next step.
+
+## Decision 17: Options and stats
+LsmOptions (sync, memtable bytes, compaction trigger, Bloom bits per key; 0 = no filter) replaces the open() overload pile; old overloads delegate to it.EngineStats counts user bytes, WAL bytes, table bytes (flush + compaction outputs), and flush/compaction counts and time, read under the write lock.
+Write amplification = (WAL bytes + table bytes) / user bytes. Stall time = flush + compaction time, because both run inside the write lock; it is the direct measure of what background compaction would remove.

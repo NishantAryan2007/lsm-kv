@@ -12,23 +12,19 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
-- MemTable + WAL + SSTables + MANIFEST + compaction. One writer at a time (writeLock), lock-free
-- readers. Flush and compaction are synchronous (inside the write lock). After any I/O error on a
-- write the engine refuses further writes; reopen to recover. The engine owns its directory:
-- files that the MANIFEST does not reference are deleted on open.
+ * MemTable + WAL + SSTables + MANIFEST + compaction. One writer at a time (writeLock), lock-free
+ * readers. Flush and compaction are synchronous (inside the write lock). After any I/O error on a
+ * write the engine refuses further writes; reopen to recover. The engine owns its directory:
+ * files that the MANIFEST does not reference are deleted on open.
  */
 public final class LsmEngine implements AutoCloseable {
     private static final int BLOCK_SIZE = 4096;
-    private static final long DEFAULT_MEMTABLE_LIMIT = 4L * 1024 * 1024;
-    private static final int DEFAULT_COMPACTION_TRIGGER = 4;
 
     /** Immutable snapshot of where data lives. Tables are newest first. */
     private record View(MemTable mem, List<Table> tables) {}
 
     private final Path dir;
-    private final boolean syncOnWrite;
-    private final long memtableLimit;
-    private final int compactionTrigger;
+    private final LsmOptions options;
     private final Object writeLock = new Object();
 
     // guarded by writeLock
@@ -37,16 +33,21 @@ public final class LsmEngine implements AutoCloseable {
     private long nextFileNumber;
     private long lastAssignedSeq;
     private boolean failed;
+    private long userBytes;
+    private long walBytesRetired;      // bytes of logs already rotated away
+    private long tableBytes;
+    private long flushes;
+    private long flushNanos;
+    private long compactions;
+    private long compactionNanos;
 
     private volatile View view;
     private volatile long publishedSeq;   // readers snapshot this
 
-    private LsmEngine(Path dir, boolean syncOnWrite, long memtableLimit, int compactionTrigger,
-                      View view, WalWriter wal, Manifest.State state, long lastSeq) {
+    private LsmEngine(Path dir, LsmOptions options, View view, WalWriter wal,
+                      Manifest.State state, long lastSeq) {
         this.dir = dir;
-        this.syncOnWrite = syncOnWrite;
-        this.memtableLimit = memtableLimit;
-        this.compactionTrigger = compactionTrigger;
+        this.options = options;
         this.view = view;
         this.wal = wal;
         this.walNumber = state.walNumber();
@@ -56,19 +57,27 @@ public final class LsmEngine implements AutoCloseable {
     }
 
     public static LsmEngine open(Path dir, boolean syncOnWrite) throws IOException {
-        return open(dir, syncOnWrite, DEFAULT_MEMTABLE_LIMIT, DEFAULT_COMPACTION_TRIGGER);
+        return open(dir, LsmOptions.defaults().withSyncOnWrite(syncOnWrite));
     }
 
     /** Compaction disabled; mainly for tests that count flushed tables. */
     public static LsmEngine open(Path dir, boolean syncOnWrite, long memtableLimit) throws IOException {
-        return open(dir, syncOnWrite, memtableLimit, Integer.MAX_VALUE);
+        return open(dir, LsmOptions.defaults()
+                .withSyncOnWrite(syncOnWrite)
+                .withMemtableBytes(memtableLimit)
+                .withCompactionTrigger(Integer.MAX_VALUE));
     }
 
     public static LsmEngine open(Path dir, boolean syncOnWrite, long memtableLimit, int compactionTrigger)
             throws IOException {
-        if (compactionTrigger < 2) {
-            throw new IllegalArgumentException("compactionTrigger must be >= 2");
-        }
+        return open(dir, LsmOptions.defaults()
+                .withSyncOnWrite(syncOnWrite)
+                .withMemtableBytes(memtableLimit)
+                .withCompactionTrigger(compactionTrigger));
+    }
+
+    public static LsmEngine open(Path dir, LsmOptions options) throws IOException {
+        Objects.requireNonNull(options, "options");
         Files.createDirectories(dir);
         Manifest.State state = Manifest.read(dir);
         if (state == null) {
@@ -103,9 +112,8 @@ public final class LsmEngine implements AutoCloseable {
                     }
                 }
             }
-            WalWriter wal = new WalWriter(walFile, syncOnWrite);
-            return new LsmEngine(dir, syncOnWrite, memtableLimit, compactionTrigger,
-                    new View(mem, List.copyOf(tables)), wal, state, maxSeq[0]);
+            WalWriter wal = new WalWriter(walFile, options.syncOnWrite());
+            return new LsmEngine(dir, options, new View(mem, List.copyOf(tables)), wal, state, maxSeq[0]);
         } catch (IOException | RuntimeException e) {
             for (Table t : tables) {
                 t.release();
@@ -122,6 +130,7 @@ public final class LsmEngine implements AutoCloseable {
             MemTable mem = view.mem();
             long seq = ++lastAssignedSeq;
             appendOrFail(seq, ValueType.PUT, key, value);
+            userBytes += key.length + value.length;
             try {
                 mem.put(key, value, seq);
             } catch (RuntimeException | Error e) {
@@ -140,6 +149,7 @@ public final class LsmEngine implements AutoCloseable {
             MemTable mem = view.mem();
             long seq = ++lastAssignedSeq;
             appendOrFail(seq, ValueType.DELETE, key, new byte[0]);
+            userBytes += key.length;
             try {
                 mem.delete(key, seq);
             } catch (RuntimeException | Error e) {
@@ -152,8 +162,8 @@ public final class LsmEngine implements AutoCloseable {
     }
 
     /**
-- Empty if the key is absent or deleted. Newest data wins: memtable first, then tables newest
-- first. If a table was retired by a compaction while we were looking, start over on the new view.
+     * Empty if the key is absent or deleted. Newest data wins: memtable first, then tables newest
+     * first. If a table was retired by a compaction while we were looking, start over on the new view.
      */
     public Optional<byte[]> get(byte[] key) throws IOException {
         Objects.requireNonNull(key, "key");
@@ -188,8 +198,8 @@ public final class LsmEngine implements AutoCloseable {
     }
 
     /**
-- Snapshot-consistent range scan over [start, end); null bounds are unbounded. The caller must
-- close the iterator. Writes made after this call returns are not visible to it.
+     * Snapshot-consistent range scan over [start, end); null bounds are unbounded. The caller must
+     * close the iterator. Writes made after this call returns are not visible to it.
      */
     public RangeIterator scan(byte[] start, byte[] end) throws IOException {
         while (true) {
@@ -226,12 +236,26 @@ public final class LsmEngine implements AutoCloseable {
         }
     }
 
+    /** A consistent snapshot of the counters for this open session. */
+    public EngineStats stats() {
+        synchronized (writeLock) {
+            return new EngineStats(userBytes, walBytesRetired + wal.bytesWritten(), tableBytes,
+                    flushes, flushNanos, compactions, compactionNanos);
+        }
+    }
+
     private void afterWrite() throws IOException {
         try {
-            if (view.mem().approximateBytes() >= memtableLimit) {
+            if (view.mem().approximateBytes() >= options.memtableBytes()) {
+                long t0 = System.nanoTime();
                 flush();
-                if (view.tables().size() >= compactionTrigger) {
+                flushes++;
+                flushNanos += System.nanoTime() - t0;
+                if (view.tables().size() >= options.compactionTrigger()) {
+                    long t1 = System.nanoTime();
                     compactAll();
+                    compactions++;
+                    compactionNanos += System.nanoTime() - t1;
                 }
             }
         } catch (IOException | RuntimeException e) {
@@ -247,7 +271,7 @@ public final class LsmEngine implements AutoCloseable {
         // 1. write the SSTable; it is invisible to recovery until the MANIFEST names it
         long tableNo = nextFileNumber++;
         Path sst = sstPath(dir, tableNo);
-        try (SSTableWriter w = new SSTableWriter(sst, BLOCK_SIZE);
+        try (SSTableWriter w = new SSTableWriter(sst, BLOCK_SIZE, options.bloomBitsPerKey());
              KvIterator it = current.mem().iterator()) {
             it.seekToFirst();
             while (it.valid()) {
@@ -255,13 +279,14 @@ public final class LsmEngine implements AutoCloseable {
                 it.next();
             }
             w.finish();   // fsyncs the file
+            tableBytes += w.bytesWritten();
         }
         Manifest.fsyncDirectory(dir);
         CrashPoints.at("flush:sst-written");
 
         // 2. a fresh WAL for the writes that follow
         long newWalNo = nextFileNumber++;
-        WalWriter newWal = new WalWriter(walPath(dir, newWalNo), syncOnWrite);
+        WalWriter newWal = new WalWriter(walPath(dir, newWalNo), options.syncOnWrite());
         CrashPoints.at("flush:wal-created");
 
         // 3. commit: the new MANIFEST makes the table live and retires the old WAL
@@ -278,6 +303,7 @@ public final class LsmEngine implements AutoCloseable {
         wal = newWal;
         walNumber = newWalNo;
         view = new View(new MemTable(), List.copyOf(newTables));
+        walBytesRetired += oldWal.bytesWritten();
         oldWal.close();
         CrashPoints.at("flush:before-old-wal-delete");
         try {
@@ -288,8 +314,8 @@ public final class LsmEngine implements AutoCloseable {
     }
 
     /**
-- Caller holds writeLock. Merges every table into one. The output is the bottom of the tree
-- (all tables are inputs and the memtable is newer), so tombstones can be dropped.
+     * Caller holds writeLock. Merges every table into one. The output is the bottom of the tree
+     * (all tables are inputs and the memtable is newer), so tombstones can be dropped.
      */
     private void compactAll() throws IOException {
         View current = view;
@@ -303,9 +329,10 @@ public final class LsmEngine implements AutoCloseable {
         }
         long written;
         try (KvIterator merged = new MergingIterator(sources);
-             SSTableWriter w = new SSTableWriter(outPath, BLOCK_SIZE)) {
+             SSTableWriter w = new SSTableWriter(outPath, BLOCK_SIZE, options.bloomBitsPerKey())) {
             written = Compactor.run(merged, w, true);
             w.finish();
+            tableBytes += w.bytesWritten();
         }
         Manifest.fsyncDirectory(dir);
         CrashPoints.at("compact:output-written");

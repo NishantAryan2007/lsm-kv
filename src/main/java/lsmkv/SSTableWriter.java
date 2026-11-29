@@ -10,9 +10,9 @@ import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.WRITE;
 
 /**
- * Writes an immutable sorted table. Entries must arrive in strictly increasing InternalKey.ORDER.
- * Layout: [block][crc] ... [filter][crc] [index block][crc] [footer 40 bytes].
- * Call finish() once; the file is not valid until then. Not thread-safe.
+- Writes an immutable sorted table. Entries must arrive in strictly increasing InternalKey.ORDER.
+- Layout: [block][crc] ... [filter][crc] [index block][crc] [footer 40 bytes].
+- Call finish() once; the file is not valid until then. Not thread-safe.
  */
 public final class SSTableWriter implements AutoCloseable {
     private static final int DEFAULT_BITS_PER_KEY = 10;
@@ -37,8 +37,8 @@ public final class SSTableWriter implements AutoCloseable {
         if (blockSize <= 0) {
             throw new IllegalArgumentException("blockSize must be > 0");
         }
-        if (bitsPerKey <= 0) {
-            throw new IllegalArgumentException("bitsPerKey must be > 0");
+        if (bitsPerKey < 0) {
+            throw new IllegalArgumentException("bitsPerKey must be >= 0 (0 disables the filter)");
         }
         this.channel = FileChannel.open(path, CREATE_NEW, WRITE);
         this.blockSize = blockSize;
@@ -56,7 +56,7 @@ public final class SSTableWriter implements AutoCloseable {
         lastKey = key;
 
         // every entry's user key goes in the filter, tombstones included; versions of one key are adjacent
-        if (lastUserKey == null || !Arrays.equals(lastUserKey, key.userKey())) {
+        if (bitsPerKey > 0 && (lastUserKey == null || !Arrays.equals(lastUserKey, key.userKey()))) {
             if (hashCount == keyHashes.length) {
                 keyHashes = Arrays.copyOf(keyHashes, hashCount * 2);
             }
@@ -79,7 +79,7 @@ public final class SSTableWriter implements AutoCloseable {
 
         long filterOffset = 0;
         long filterLen = 0;
-        if (hashCount > 0) {
+        if (bitsPerKey > 0 && hashCount > 0) {
             BloomFilter filter = new BloomFilter(hashCount, bitsPerKey);
             for (int i = 0; i < hashCount; i++) {
                 filter.addHash(keyHashes[i]);
@@ -103,6 +103,11 @@ public final class SSTableWriter implements AutoCloseable {
 
         channel.force(true);
         finished = true;
+    }
+
+    /** Bytes written so far; after finish() this is the size of the file. */
+    public long bytesWritten() {
+        return offset;
     }
 
     private void flushBlock() throws IOException {
